@@ -38,6 +38,7 @@ Dépendances :
 import argparse
 import configparser
 import sys
+import threading
 import warnings
 from datetime import datetime, timezone
 
@@ -183,20 +184,165 @@ def load_catalog(csvfile: str) -> pd.DataFrame:
     return df
 
 
+# ---------------------------------------------------------------------------
+# Résolution de nom : SIMBAD Strasbourg, puis miroir Harvard, puis Sesame
+# ---------------------------------------------------------------------------
+
+# Miroirs SIMBAD, dans l'ordre d'essai. Seuls ceux que la version installée
+# d'astroquery connaît (astroquery.simbad.conf.servers_list) sont utilisés :
+# le miroir sud-africain n'apparaît que dans les versions récentes.
+# Afrique du Sud avant Harvard : test du 10/12/2026, IDIA répond en ~2 s
+# alors que Harvard ne répondait pas (> 60 s).
+SIMBAD_MIRRORS = [
+    ("SIMBAD Strasbourg",     "simbad.cds.unistra.fr"),
+    ("SIMBAD Afrique du Sud", "simbad.idia.ac.za"),
+    ("SIMBAD Harvard",        "simbad.harvard.edu"),
+]
+RESOLVE_TIMEOUT_S = 5      # délai d'attente par serveur (secondes)
+
+# Source ayant résolu le dernier nom (affichée par l'interface)
+DERNIERE_SOURCE = ""
+
+
+def _avec_delai(fn, delai_s):
+    """Exécute fn() dans un thread ; TimeoutError si pas de réponse à temps.
+    Le thread abandonné (daemon) se termine seul en arrière-plan."""
+    boite = {}
+
+    def run():
+        try:
+            boite["res"] = fn()
+        except BaseException as e:      # y compris SystemExit
+            boite["err"] = e
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(delai_s)
+    if t.is_alive():
+        raise TimeoutError(f"pas de réponse en {delai_s:.0f} s")
+    if "err" in boite:
+        raise boite["err"]
+    return boite["res"]
+
+
+def _interroge_simbad(name: str, server: str):
+    """query_object sur un miroir SIMBAD donné. None si objet inconnu."""
+    from astroquery.simbad import SimbadClass
+    s = SimbadClass()
+    s.server = server
+    result = s.query_object(name)
+    if result is None or len(result) == 0:
+        return None
+    return result
+
+
+def _interroge_sesame(name: str):
+    """Sesame (SIMBAD + NED + VizieR) via astropy, serveurs CDS puis miroir
+    CfA Harvard (liste par défaut d'astropy). None si objet inconnu."""
+    from astropy.coordinates import get_icrs_coordinates
+    from astropy.coordinates.name_resolve import NameResolveError
+    from astropy.utils.data import conf as data_conf
+    try:
+        with data_conf.set_temp("remote_timeout", RESOLVE_TIMEOUT_S):
+            return get_icrs_coordinates(name)
+    except NameResolveError as e:
+        if "Unable to find" in str(e):
+            return None                 # serveur joint, objet inconnu
+        raise                           # serveurs injoignables
+
+
 def resolve_by_name(name: str) -> SkyCoord:
-    """Résout un nom d'objet via SIMBAD et retourne un SkyCoord ICRS J2000."""
-    from astroquery.simbad import Simbad
-    print(f"[INFO] Résolution SIMBAD de '{name}'...")
-    result = Simbad.query_object(name)
-    if result is None:
-        sys.exit(f"[ERREUR] Objet '{name}' introuvable dans SIMBAD.")
+    """Résout un nom d'objet et retourne un SkyCoord ICRS J2000.
+
+    Essaie dans l'ordre : SIMBAD Strasbourg, miroirs SIMBAD Harvard et
+    Afrique du Sud (si connus d'astroquery), puis Sesame (CDS puis miroir
+    CfA). Chaque serveur a RESOLVE_TIMEOUT_S secondes.
+    Si SIMBAD répond « objet inconnu », le miroir (même base) est sauté.
+    """
+    global DERNIERE_SOURCE
+    DERNIERE_SOURCE = ""
+    print(f"[INFO] Résolution de '{name}'...")
+    echecs = []
+    inconnu = False
+
+    # Import d'astroquery HORS délai : le premier import peut prendre
+    # plusieurs secondes (surtout sous Windows) et ne doit pas être compté
+    # comme un serveur muet.
+    try:
+        from astroquery.simbad import conf as simbad_conf, SimbadClass  # noqa: F401
+        connus = list(simbad_conf.servers_list)
+    except Exception:
+        connus = [s for _, s in SIMBAD_MIRRORS[:1]]
+    miroirs = [(l, s) for l, s in SIMBAD_MIRRORS if s in connus]
+
+    for label, server in miroirs:
+        if inconnu:
+            break                       # même base : inutile d'insister
+        try:
+            result = _avec_delai(lambda s=server: _interroge_simbad(name, s),
+                                 RESOLVE_TIMEOUT_S)
+            coord = None if result is None else _coord_depuis_simbad(result)
+        except Exception as e:
+            echecs.append(f"{label} : {_court(e)}")
+            print(f"[AVERT] {label} indisponible ({_court(e)})")
+            continue
+        if coord is None:
+            inconnu = True
+            echecs.append(f"{label} : objet inconnu")
+            continue
+        DERNIERE_SOURCE = label
+        _affiche_coord(coord, label)
+        return coord
+
+    # Dernier recours : Sesame (2 serveurs -> délai doublé)
+    label = "Sesame"
+    try:
+        coord = _avec_delai(lambda: _interroge_sesame(name),
+                            2 * RESOLVE_TIMEOUT_S + 1)
+    except Exception as e:
+        coord = None
+        echecs.append(f"{label} : {_court(e)}")
+        print(f"[AVERT] {label} indisponible ({_court(e)})")
+    else:
+        if coord is None:
+            inconnu = True
+            echecs.append(f"{label} : objet inconnu")
+        else:
+            DERNIERE_SOURCE = label
+            _affiche_coord(coord, label)
+            return coord
+
+    detail = "\n".join(f"  - {m}" for m in echecs)
+    if inconnu:
+        sys.exit(f"[ERREUR] Objet '{name}' introuvable.\n{detail}")
+    sys.exit("[ERREUR] Serveurs de résolution injoignables.\n"
+             "Saisissez la cible en RA / Dec.\n" + detail)
+
+
+def _court(e, n=90) -> str:
+    """Première ligne non vide du message d'erreur, tronquée (pour l'affichage)."""
+    lignes = [l.strip(" -") for l in str(e).splitlines() if l.strip(" -")]
+    txt = lignes[0] if lignes else type(e).__name__
+    if txt.endswith(":") and len(lignes) > 1:   # « ... at: » + URL / cause
+        txt = f"{txt} {lignes[1]}"
+    return txt if len(txt) <= n else txt[: n - 1] + "…"
+
+
+def _affiche_coord(coord: SkyCoord, source: str):
+    ra_str  = coord.ra.to_string(unit=u.hourangle, sep="hms", precision=1, pad=True)
+    dec_str = coord.dec.to_string(unit=u.deg, sep="dms", precision=0, alwayssign=True, pad=True)
+    print(f"[INFO] Coordonnées ({source}) : {ra_str}  {dec_str}")
+
+
+def _coord_depuis_simbad(result) -> SkyCoord:
+    """Convertit la table renvoyée par SIMBAD en SkyCoord."""
     # Les versions récentes d'astroquery retournent "ra"/"dec" en minuscules
     cols = {c.lower(): c for c in result.colnames}
     ra_col  = cols.get("ra",  None)
     dec_col = cols.get("dec", None)
     if ra_col is None or dec_col is None:
-        sys.exit(f"[ERREUR] Colonnes RA/Dec introuvables dans la réponse SIMBAD.\n"
-                 f"         Colonnes disponibles : {result.colnames}")
+        raise ValueError("Colonnes RA/Dec introuvables dans la réponse SIMBAD "
+                         f"(colonnes : {result.colnames})")
     # La nouvelle API SIMBAD (TAP, astroquery >= 0.4.6) retourne ra/dec
     # directement en degrés décimaux (float). L'ancienne API renvoyait
     # du sexagésimal en heures pour RA — on détecte le type pour compatibilité.
@@ -211,9 +357,6 @@ def resolve_by_name(name: str) -> SkyCoord:
         # Ancienne API : chaînes sexagésimales RA en heures, Dec en degrés
         coord = SkyCoord(ra=ra_val, dec=dec_val,
                          unit=(u.hourangle, u.deg), frame="icrs")
-    ra_str  = coord.ra.to_string(unit=u.hourangle, sep="hms", precision=1, pad=True)
-    dec_str = coord.dec.to_string(unit=u.deg, sep="dms", precision=0, alwayssign=True, pad=True)
-    print(f"[INFO] Coordonnées : {ra_str}  {dec_str}")
     return coord
 
 

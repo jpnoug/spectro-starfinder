@@ -5,7 +5,8 @@ Outil de recherche d'**étoiles de référence** pour la spectroscopie amateur.
 À partir d'une cible (nom SIMBAD, coordonnées RA/Dec, ou **entêtes FITS d'une
 séquence d'acquisition**), l'outil recherche dans un catalogue les étoiles
 utilisables pour la calibration de la réponse instrumentale, en privilégiant
-celles présentes dans les bibliothèques spectrales **MILES** et **MELCHIORS**.
+celles présentes dans les bibliothèques spectrales **MILES** et **MELCHIORS**,
+ainsi que les standards spectrophotométriques **CALSPEC** du HST.
 
 La sélection ne se fait pas seulement par proximité angulaire : l'outil calcule
 l'**altitude et la masse d'air** de chaque candidate à l'instant considéré, et
@@ -21,10 +22,10 @@ Serge Golovanow.
 
 | Fichier | Rôle |
 |---|---|
-| `star_finder.py` | Moteur de calcul (résolution SIMBAD, séparation angulaire, alt/az, filtres). Utilisable en ligne de commande. |
+| `star_finder.py` | Moteur de calcul (résolution de nom avec serveurs de secours, séparation angulaire, alt/az, filtres). Utilisable en ligne de commande. |
 | `star_finder_gui.py` | Interface graphique (Tkinter, thème sombre) avec graphes de trajectoire. |
 | `fits_target.py` | Lecture des entêtes FITS d'acquisition, trajectoire altitude/masse d'air de la cible. |
-| `base.csv` | Catalogue d'étoiles (colonnes `Name, NomCommun, RA, Dec, Vmag, SpType, B-V, Ebv, Miles, Sp_s, Melchiors`). La colonne `NomCommun` donne le nom usuel de l'étoile (nom propre, ex. *Vega*, *Merak* ; sinon désignation de Bayer/Flamsteed, ex. *31 Vir*) quand il existe. |
+| `base.csv` | Catalogue de 2974 étoiles (colonnes `Name, NomCommun, RA, Dec, Vmag, SpType, B-V, Ebv, Miles, Sp_s, Melchiors, Calspec`). La colonne `NomCommun` donne le nom usuel de l'étoile (nom propre, ex. *Vega*, *Merak* ; sinon désignation de Bayer/Flamsteed, ex. *31 Vir*) quand il existe. La colonne `Calspec` donne le nom du fichier CALSPEC (ex. `hd93521_stis_007.fits`) pour les étoiles de cette bibliothèque. |
 | `observer.ini` | Position de l'observateur (latitude, longitude, altitude). À adapter à votre lieu. |
 
 ## Installation
@@ -75,15 +76,22 @@ se trouvent dans le répertoire courant.
 
 Trois modes, sélectionnables dans le panneau *Cible* :
 
-- **Nom SIMBAD** — résolution en ligne du nom saisi ;
+- **Nom SIMBAD** — résolution en ligne du nom saisi, avec bascule automatique
+  sur des serveurs de secours si SIMBAD Strasbourg ne répond pas (voir
+  *Résolution des noms* plus bas) ;
 - **RA / Dec** — coordonnées sexagésimales (`10:01:04` / `+40:10:20`) ;
 - **Depuis FITS** — activé automatiquement après chargement d'une séquence
   d'acquisition (voir ci-dessous).
 
+Le même panneau regroupe le chargement des FITS : bouton **Choisir des FITS…**
+sur la ligne du mode FITS, puis, en dessous, le résumé des poses et la hauteur
+moyenne (« Aucun FITS chargé. » tant que rien n'est chargé).
+
 #### Cible depuis les FITS
 
-*Fichiers ▾ → Charger des FITS de la cible…* (ou le bouton **Choisir des FITS…**)
-lit les entêtes d'un lot de poses et en déduit la trajectoire réelle de la cible.
+*Fichiers ▾ → Charger des FITS de la cible…* (ou le bouton **Choisir des FITS…**
+du panneau *Cible*) lit les entêtes d'un lot de poses et en déduit la
+trajectoire réelle de la cible.
 
 Mots-clés exploités : `DATE-OBS`, `EXPTIME`, `OBJCTRA` / `OBJCTDEC` (ou `RA` /
 `DEC`), `OBJECT`, `SITELAT` / `SITELONG` / `SITEELEV`, et à titre indicatif
@@ -103,6 +111,11 @@ Ce que fait le chargement :
   utilisés. Si les pointages diffèrent de plus de 0,5°, un avertissement signale
   que la sélection mélange probablement plusieurs cibles — sans rien retirer.
 
+Les coordonnées affichées en mode FITS sont celles du **pointage du télescope**
+écrites dans les entêtes, pas la position catalogue de l'objet : un écart de
+quelques dizaines de secondes d'arc avec SIMBAD est normal (erreur de pointage
+de la monture) et sans effet sur le choix des étoiles de référence.
+
 La masse d'air est calculée par la formule de **Kasten & Young (1989)**, qui
 reste valable près de l'horizon là où sec(z) diverge.
 
@@ -113,6 +126,11 @@ reste valable près de l'horizon là où sec(z) diverge.
   visée (10° par défaut ; vide = inactif).
 - **Alt min (°)** — altitude minimale au-dessus de l'horizon (vide = inactif).
 - **Type** — boutons-bascule `O B A F G K M` (B et A actifs par défaut).
+- **Cat** — boutons-bascule `Miles`, `Melch`, `Calsp`, `Autres`. Aucun bouton
+  enfoncé = pas de filtre (comportement par défaut). Sinon, seules les étoiles
+  appartenant à **au moins un** des catalogues enfoncés sont gardées ; `Autres`
+  désigne les étoiles qui ne sont dans aucune des trois bibliothèques. Le
+  filtre s'applique au clic sur *Rechercher*, comme le filtre Type.
 
 Les filtres de hauteur nécessitent une date/heure d'observation. Les boutons
 *Maintenant* et *Effacer* agissent sur le couple date/heure (UTC).
@@ -163,8 +181,11 @@ Colonnes : `Nom`, `Sep (°)`, `Az (°)`, `Alt (°)`, `Δh (°)`, `Airmass`, `Vma
 l'en-tête.
 
 - La colonne **Cat** indique l'appartenance aux bibliothèques : `Miles`,
-  `Melch`, ou `M+Mel`. Les étoiles MILES sont affichées en vert, MELCHIORS en
-  orange.
+  `Melch`, ou `M+Mel`, précédé de `Cal+` pour une étoile CALSPEC (`Calsp`
+  seul si elle n'est que dans CALSPEC). Les étoiles MILES sont affichées en
+  vert, MELCHIORS en orange.
+- Si aucune étoile ne passe les filtres, la barre de statut le signale et
+  rappelle de vérifier les filtres Type / Cat / |Δh| / rayon.
 - Un symbole **⚠** signale les valeurs de E(B–V) supérieures à 0,3.
 - Au survol d'une ligne, une **info-bulle** affiche le nom commun de l'étoile
   (`NomCommun` du catalogue) lorsqu'il est renseigné — pratique pour identifier
@@ -218,6 +239,45 @@ python star_finder.py --target "Vega"  --radius 10 --datetime now --sp-type B A
 
 Options principales : `--target` / `--ra` + `--dec`, `--radius`, `--max`,
 `--catalog`, `--config`, `--datetime`, `--min-alt`, `--max-dalt`, `--sp-type`.
+
+## Résolution des noms (serveurs de secours)
+
+Un nom de cible (saisi, ou `OBJECT` d'un FITS sans coordonnées) est résolu en
+essayant successivement :
+
+1. **SIMBAD Strasbourg** (`simbad.cds.unistra.fr`) ;
+2. **SIMBAD Afrique du Sud** (`simbad.idia.ac.za`, miroir de l'IDIA) ;
+3. **SIMBAD Harvard** (`simbad.harvard.edu`) ;
+4. **Sesame** (CDS puis miroir CfA), qui interroge aussi NED et VizieR.
+
+Chaque serveur dispose de **5 s** (constante `RESOLVE_TIMEOUT_S` dans
+`star_finder.py`) ; un serveur muet ou en erreur est sauté. Si SIMBAD répond
+« objet inconnu », les autres miroirs (même base) ne sont pas interrogés et l'on
+passe directement à Sesame. La barre de statut indique le serveur qui a répondu
+(« … | via SIMBAD Afrique du Sud »). Si tout échoue, un message
+« Serveurs injoignables » invite à saisir la cible en RA/Dec.
+
+Seuls les miroirs connus de la version installée d'astroquery sont essayés : le
+miroir sud-africain demande une version récente (0.4.12 testée) —
+`pip install -U astroquery`. Les serveurs essayés et la raison de chaque échec
+sont affichés dans le terminal (lignes `[AVERT]`).
+
+## À propos des étoiles CALSPEC
+
+[CALSPEC](https://www.stsci.edu/hst/instrumentation/reference-data-for-calibration-and-tools/astronomical-catalogs/calspec)
+est la bibliothèque de spectres de référence en **flux absolu** du HST
+(STScI), utilisée pour l'étalonnage spectrophotométrique. La base inclut les
+50 étoiles CALSPEC de V ≤ 10 (hors HD 200775, étoile Be variable à raies
+d'émission) : 16 étaient déjà présentes et sont simplement marquées dans la
+colonne `Calspec`, 34 ont été ajoutées. Le nom de fichier indiqué permet de
+télécharger le spectre de référence dans l'archive
+`https://archive.stsci.edu/hlsps/reference-atlases/cdbs/current_calspec/` (les
+numéros de version des fichiers évoluent : vérifier la dernière version
+disponible).
+
+Les étoiles ajoutées n'ont pas de `NomCommun` ni de `Ebv` renseignés.
+Points d'attention : HD 209458 présente des transits planétaires (~1,5 %),
+σ Ori est un système multiple, BD+17 4708 a une variabilité signalée.
 
 ## À propos de la colonne Nom commun
 

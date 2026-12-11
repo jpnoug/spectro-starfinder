@@ -83,8 +83,8 @@ COLUMNS = [
     ("Δh (°)",   "DHvise_deg", 65, "e"),
     ("Airmass",  "Airmass",    65, "e"),
     ("Vmag",     "Vmag",       55, "e"),
-    ("SpType",   "SpType",     85, "w"),
-    ("Cat",      "Miles",      50, "center"),
+    ("SpType",   "SpType",     85, "e"),
+    ("Cat",      "Miles",      75, "center"),
     ("RA",       "RA",         95, "w"),
     ("Dec",      "Dec",        95, "w"),
     ("B-V",      "B-V",        55, "e"),
@@ -92,6 +92,52 @@ COLUMNS = [
 ]
 
 PAD = {"padx": 6, "pady": 4}
+
+# Filtre catalogue : (clé interne, libellé du bouton)
+CAT_FILTERS = [
+    ("miles",  "Miles"),
+    ("melch",  "Melch"),
+    ("calsp",  "Calsp"),
+    ("autres", "Autres"),   # étoiles hors Miles / Melchiors / Calspec
+]
+
+
+def _col_renseignee(df: pd.DataFrame, col: str) -> pd.Series:
+    """Vrai si la colonne existe et contient une valeur non vide."""
+    if col not in df.columns:
+        return pd.Series(False, index=df.index)
+    s = df[col]
+    return s.notna() & ~s.astype(str).str.strip().isin(["", "nan"])
+
+
+def filtre_catalogues(df: pd.DataFrame, cats) -> pd.DataFrame:
+    """Garde les étoiles appartenant à AU MOINS UN des catalogues cochés (OU).
+
+    cats : liste de clés de CAT_FILTERS, ou None / liste vide = pas de filtre.
+    Mêmes règles d'appartenance que la colonne « Cat » du tableau :
+      Miles     -> colonne Miles renseignée
+      Melchiors -> colonne Melchiors == "oui"
+      Calspec   -> colonne Calspec renseignée (absente des anciennes bases)
+      Autres    -> aucune des trois
+    """
+    if not cats or df is None or df.empty:
+        return df
+    miles = _col_renseignee(df, "Miles")
+    if "Melchiors" in df.columns:
+        mel = df["Melchiors"].astype(str).str.strip().eq("oui")
+    else:
+        mel = pd.Series(False, index=df.index)
+    cal = _col_renseignee(df, "Calspec")
+    masques = {
+        "miles": miles,
+        "melch": mel,
+        "calsp": cal,
+        "autres": ~(miles | mel | cal),
+    }
+    garder = pd.Series(False, index=df.index)
+    for c in cats:
+        garder |= masques[c]
+    return df[garder].copy()
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +307,8 @@ class StarFinderApp(tk.Tk):
         self._sort_reverse = False
         self._results_df   = None
         self._sptype_vars  = {}   # cases a cocher SpType
+        self._cat_vars     = {}   # boutons-bascule catalogue (Miles, ...)
+        self._cat_btns     = {}
 
         # --- Cible depuis FITS -------------------------------------------
         self._trajectory   = None            # TargetTrajectory
@@ -295,6 +343,13 @@ class StarFinderApp(tk.Tk):
             btn.config(fg=BG)          # sombre sur bleu (sélectionné)
         else:
             btn.config(fg=FG2)         # gris clair sur fond sombre
+
+    def _update_cat_color(self, key):
+        # Même rendu que les boutons de type spectral.
+        btn = self._cat_btns.get(key)
+        if btn is None:
+            return
+        btn.config(fg=BG if self._cat_vars[key].get() else FG2)
 
     def _build_ui(self):
         # Menu contextuel « Fichier » (plus de bandeau de menu en haut, pour
@@ -368,35 +423,27 @@ class StarFinderApp(tk.Tk):
             frm_target, text="Depuis FITS",
             variable=self._target_mode, value="fits",
             command=self._update_target_state, state="disabled")
-        self._fits_radio.grid(row=3, column=0, columnspan=3, sticky="w",
-                              pady=(6, 0))
+        self._fits_radio.grid(row=3, column=0, sticky="w", pady=(6, 0))
 
-        # Cible depuis FITS (trajectoire / masse d'air) — entre Cible et Date
-        frm_fits = ttk.LabelFrame(top, text="Cible depuis FITS", padding=8)
-        frm_fits.pack(side=tk.LEFT, fill=tk.Y, **PAD)
-        # largeur de panneau maîtrisée : les colonnes ne s'étirent pas
-        frm_fits.grid_columnconfigure(0, weight=0)
-        frm_fits.grid_columnconfigure(1, weight=0)
-        frm_fits.grid_columnconfigure(2, weight=0)
-
-        ttk.Button(frm_fits, text="Choisir des FITS...",
+        # Ex-panneau « Cible depuis FITS », fusionné ici : bouton de
+        # chargement sur la ligne du mode FITS, infos en dessous (indentées).
+        ttk.Button(frm_target, text="Choisir des FITS...",
                    command=self._browse_fits_files).grid(
-            row=0, column=0, columnspan=3, sticky="ew")
+            row=3, column=1, columnspan=2, sticky="ew", padx=(4, 0),
+            pady=(6, 0))
 
-        # info sur 3 colonnes, largeur fixe -> ne pousse pas les colonnes
-        ttk.Label(frm_fits, textvariable=self._fits_info,
+        # largeur fixe (wraplength) -> l'info ne pousse pas les colonnes
+        ttk.Label(frm_target, textvariable=self._fits_info,
                   style="Dim.TLabel", wraplength=240, justify="left").grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(4, 4))
+            row=4, column=0, columnspan=3, sticky="w", padx=(20, 0),
+            pady=(4, 0))
 
-        ttk.Label(frm_fits, text="h moyen :").grid(
-            row=2, column=0, sticky="w")
-        ttk.Label(frm_fits, textvariable=self._h_mean_lbl,
-                  style="Dim.TLabel").grid(row=2, column=1, columnspan=2,
-                                            sticky="w")
-        ttk.Label(frm_fits,
-                  text="h visée : ligne rouge déplaçable",
-                  style="Dim.TLabel", wraplength=240, justify="left").grid(
-            row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        frm_hmean = ttk.Frame(frm_target)
+        frm_hmean.grid(row=5, column=0, columnspan=3, sticky="w",
+                       padx=(20, 0), pady=(2, 0))
+        ttk.Label(frm_hmean, text="h moyen :").pack(side=tk.LEFT)
+        ttk.Label(frm_hmean, textvariable=self._h_mean_lbl,
+                  style="Dim.TLabel").pack(side=tk.LEFT, padx=(4, 0))
 
         # Date / heure
         frm_time = ttk.LabelFrame(top, text="Date / Heure (UTC)", padding=8)
@@ -472,6 +519,30 @@ class StarFinderApp(tk.Tk):
             cb.pack(side=tk.LEFT, padx=1)
             self._sptype_btns[letter] = cb
             self._update_sptype_color(letter)   # état initial
+
+        # Filtre catalogue : même style de boutons-bascule, sur la ligne
+        # suivante. Aucun bouton enfoncé = pas de filtre ; sinon on garde les
+        # étoiles d'au moins un des catalogues enfoncés (OU).
+        cat_frame = ttk.Frame(frm_filters)
+        cat_frame.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 2))
+        ttk.Label(cat_frame, text="Cat :",
+                  style="Dim.TLabel").pack(side=tk.LEFT, padx=(0, 4))
+        for key, label in CAT_FILTERS:
+            var = tk.BooleanVar(value=False)
+            self._cat_vars[key] = var
+            cb = tk.Checkbutton(
+                cat_frame, text=label, variable=var,
+                indicatoron=False, width=6,
+                bg=BG3, fg=FG2, selectcolor=ACCENT,
+                activebackground=SEL_BG, activeforeground=BG,
+                relief="flat", bd=0, padx=1,
+                command=lambda k=key: self._update_cat_color(k))
+            cb.pack(side=tk.LEFT, padx=1)
+            self._cat_btns[key] = cb
+            self._update_cat_color(key)          # état initial
+        ttk.Label(frm_filters, text="aucun = tous",
+                  style="Dim.TLabel").grid(row=5, column=0, columnspan=3,
+                                           sticky="w")
 
         # Contenu du panneau Action (frm_action a ete cree et ancre a droite
         # plus haut, avant les panneaux de gauche).
@@ -773,6 +844,8 @@ class StarFinderApp(tk.Tk):
 
         # Récupérer les types spectraux cochés
         sp_types = [l for l, v in self._sptype_vars.items() if v.get()] or None
+        # Catalogues enfoncés (None = pas de filtre)
+        cats = [k for k, v in self._cat_vars.items() if v.get()] or None
 
         # IMPORTANT : lire TOUTES les valeurs de widgets ici, dans le thread
         # principal. Tkinter interdit l'accès aux widgets depuis un thread
@@ -784,6 +857,7 @@ class StarFinderApp(tk.Tk):
             "max_res": max_res,
             "dt_str": dt_str,
             "sp_types": sp_types,
+            "cats": cats,
             "mode": self._target_mode.get(),
             "name": self._name_var.get().strip(),
             "ra_s": self._ra_var.get().strip(),
@@ -817,6 +891,7 @@ class StarFinderApp(tk.Tk):
         dt_str   = params["dt_str"]
         sp_types = params["sp_types"]
         mode     = params["mode"]
+        resolved_via = ""
 
         try:
             if mode == "fits":
@@ -840,6 +915,9 @@ class StarFinderApp(tk.Tk):
                 self.after(0, lambda: self._status(
                     f"Resolution SIMBAD de '{name}'..."))
                 target = resolve_by_name(name)
+                # serveur ayant répondu (SIMBAD Strasbourg / Harvard, Sesame)
+                resolved_via = getattr(sys.modules.get("star_finder"),
+                                       "DERNIERE_SOURCE", "")
             else:
                 ra_s  = params["ra_s"]
                 dec_s = params["dec_s"]
@@ -849,8 +927,9 @@ class StarFinderApp(tk.Tk):
                     return
                 target = resolve_by_sexagesimal(ra_s, dec_s)
         except SystemExit as e:
-            self.after(0, lambda m=str(e): messagebox.showerror(
-                "Cible introuvable", m))
+            titre = ("Serveurs injoignables" if "injoignables" in str(e)
+                     else "Cible introuvable")
+            self.after(0, lambda m=str(e), t=titre: messagebox.showerror(t, m))
             return
         except ValueError as e:
             self.after(0, lambda m=str(e): messagebox.showerror(
@@ -905,6 +984,8 @@ class StarFinderApp(tk.Tk):
                            f"Alt={talt:.1f}°  Az={taz:.1f}°")
         else:
             target_info = f"Cible : {ra_s}  {dec_s}"
+        if mode == "name" and resolved_via:
+            target_info += f"  |  via {resolved_via}"
 
         self.after(0, lambda ti=target_info: self._status(
             f"Calcul... {ti}"))
@@ -942,6 +1023,9 @@ class StarFinderApp(tk.Tk):
                 sp_types=sp_types,
                 max_results=None,
             )
+
+        # Filtre catalogue (Miles / Melchiors / Calspec / Autres), en OU
+        results = filtre_catalogues(results, params.get("cats"))
 
         # Colonne masse d'air (dérivée de l'altitude) pour affichage/tri
         if "Alt_deg" in results.columns and ft is not None:
@@ -1031,7 +1115,8 @@ class StarFinderApp(tk.Tk):
             self._tree.delete(row)
 
         if df.empty:
-            self._status(f"Aucun resultat.  {target_info}")
+            self._status("Aucun resultat (vérifier filtres Type / Cat / "
+                         f"|Δh| / rayon).  {target_info}")
             return
 
         has_altaz = "Alt_deg" in df.columns
@@ -1075,6 +1160,9 @@ class StarFinderApp(tk.Tk):
                          and str(raw_miles).strip() not in ("", "nan"))
             raw_mel   = row.get("Melchiors", "")
             is_mel    = str(raw_mel).strip() == "oui"
+            raw_cal   = row.get("Calspec", "")
+            is_cal    = (pd.notna(raw_cal)
+                         and str(raw_cal).strip() not in ("", "nan"))
             if is_miles and is_mel:
                 ref_str = "M+Mel"
             elif is_miles:
@@ -1083,6 +1171,9 @@ class StarFinderApp(tk.Tk):
                 ref_str = "Melch"
             else:
                 ref_str = ""
+            # CALSPEC (flux absolu HST) : signalé en tête
+            if is_cal:
+                ref_str = "Cal+" + ref_str if ref_str else "Calsp"
 
             # RA sans fraction de seconde, Dec en degrés
             ra_str = SkyCoord(ra=row["RA"] * u.deg, dec=0 * u.deg).ra.to_string(
